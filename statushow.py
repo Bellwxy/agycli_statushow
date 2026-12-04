@@ -17,7 +17,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import unicodedata
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 
@@ -93,6 +95,235 @@ def fmt_tok(n):
 def fmt_tps(val):
     v = float(val or 0.0)
     return "{:.0f}".format(v) if v >= 100.0 else "{:.1f}".format(v)
+
+
+def fmt_ttft(sec):
+    s = float(sec or 0.0)
+    if s < 1.0:
+        return "{:.0f}ms".format(s * 1000.0)
+    if s < 60.0:
+        return "{:.1f}s".format(s)
+    return "{:.0f}s".format(s)
+
+
+def _parse_iso_ts(iso_str):
+    """Parses an RFC3339 / ISO-8601 UTC timestamp string into Unix epoch seconds (Python 3.8+)."""
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    s = iso_str.strip()
+    if not s:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _fmt_reset_eta(seconds):
+    """Formats seconds until quota reset into a compact human-readable duration."""
+    if seconds is None:
+        return ""
+    sec = int(seconds)
+    if sec <= 0:
+        return ""
+    if sec >= 86400:
+        days = sec // 86400
+        hours = (sec % 86400) // 3600
+        return "{}d{}h".format(days, hours) if hours > 0 else "{}d".format(days)
+    if sec >= 3600:
+        hours = sec // 3600
+        mins = (sec % 3600) // 60
+        return "{}h{}m".format(hours, mins) if mins > 0 else "{}h".format(hours)
+    if sec >= 60:
+        return "{}m".format(sec // 60)
+    return "<1m"
+
+
+def _fmt_quota_pct(frac):
+    pct = max(0.0, min(1.0, float(frac))) * 100.0
+    if pct >= 99.95:
+        return "100%"
+    if 0.0 < pct < 10.0:
+        return "{:.1f}%".format(pct)
+    return "{:.0f}%".format(pct)
+
+
+def _quota_pool_key(bucket_id):
+    bid = str(bucket_id or "").lower()
+    if "argon" in bid:
+        return "argon"
+    if re.search(r"claude|gpt|openai|\b3p\b|third[_-]?party", bid):
+        return "claude"
+    if "gemini" in bid:
+        return "gemini"
+    return ""
+
+
+def _model_quota_pool(model_name, available_pools):
+    raw = str(model_name or "").strip()
+    if not raw:
+        return ""
+    if re.match(r"^orchestrator\b", raw, re.I):
+        m = re.search(r"\(([^)]+)\)", raw)
+        if m and m.group(1).strip():
+            raw = m.group(1).strip()
+    low = raw.lower()
+    if "argon" in low and (not available_pools or "argon" in available_pools):
+        return "argon"
+    if re.search(r"claude|gpt|openai|\b3p\b", low):
+        return "claude"
+    if re.search(r"gemini|orchestrator|argon", low):
+        return "gemini"
+    return ""
+
+
+def _quota_window(bucket_id, info, reset_secs):
+    win = str(info.get("window") or "").strip().lower()
+    if win in ("5h", "weekly"):
+        return win
+    bid = str(bucket_id or "").lower()
+    if re.search(r"weekly|week|\b7d\b", bid):
+        return "weekly"
+    if re.search(r"5h|5hr|5[_-]?hour|short|rolling", bid):
+        return "5h"
+    if reset_secs is not None:
+        if reset_secs > 6 * 3600:
+            return "weekly"
+        if reset_secs > 0:
+            return "5h"
+    return ""
+
+
+def resolve_quota_status(data, model_name, cache):
+    """Extracts 5h and weekly quota buckets for the active model from the CLI payload."""
+    raw_quota = data.get("quota")
+    now = time.time()
+    email = str(data.get("email") or "").strip().lower()
+    cached_age = 0.0
+
+    if isinstance(raw_quota, dict) and raw_quota:
+        quota_map = raw_quota
+        if email:
+            prev_lq = cache.get("_last_quota")
+            if (
+                not isinstance(prev_lq, dict)
+                or prev_lq.get("email") != email
+                or prev_lq.get("quota") != raw_quota
+                or (now - float(prev_lq.get("ts") or 0.0)) >= 60.0
+            ):
+                cache["_last_quota"] = {"email": email, "ts": round(now, 1), "quota": raw_quota}
+    elif email:
+        lq = cache.get("_last_quota")
+        if (
+            isinstance(lq, dict)
+            and lq.get("email") == email
+            and isinstance(lq.get("quota"), dict)
+            and 0.0 <= (now - float(lq.get("ts") or 0.0)) < 300.0
+        ):
+            quota_map = lq["quota"]
+            cached_age = max(0.0, now - float(lq.get("ts") or now))
+        else:
+            return None
+    else:
+        return None
+
+    parsed = []
+    for bucket_id, info in quota_map.items():
+        if not isinstance(info, dict) or info.get("disabled") is True:
+            continue
+
+        raw_frac = info.get("remaining_fraction")
+        if raw_frac is None:
+            raw_frac = info.get("remainingFraction")
+        frac = None
+        if isinstance(raw_frac, (int, float)) and not isinstance(raw_frac, bool):
+            frac = max(0.0, min(1.0, float(raw_frac)))
+
+        raw_amt = info.get("remaining_amount")
+        if raw_amt is None:
+            raw_amt = info.get("remainingAmount")
+        amount = None
+        if isinstance(raw_amt, (int, float)) and not isinstance(raw_amt, bool):
+            amount = float(raw_amt)
+
+        if frac is None and amount is None:
+            continue
+
+        reset_ts = _parse_iso_ts(info.get("reset_time") or info.get("resetTime"))
+        raw_rsec = info.get("reset_in_seconds")
+        if raw_rsec is None:
+            raw_rsec = info.get("resetInSeconds")
+
+        reset_secs = None
+        if reset_ts is not None:
+            reset_secs = max(0, int(round(reset_ts - now)))
+        elif isinstance(raw_rsec, (int, float)) and not isinstance(raw_rsec, bool):
+            reset_secs = max(0, int(round(float(raw_rsec) - cached_age)))
+
+        parsed.append({
+            "id": str(bucket_id),
+            "pool": _quota_pool_key(bucket_id),
+            "window": _quota_window(bucket_id, info, reset_secs),
+            "fraction": frac,
+            "amount": amount,
+            "reset_secs": reset_secs,
+        })
+
+    if not parsed:
+        return None
+
+    available_pools = set(b["pool"] for b in parsed if b["pool"])
+    target_pool = _model_quota_pool(model_name, available_pools)
+
+    def _pick_bucket(candidates):
+        if not candidates:
+            return None
+        # Prefer the tightest (lowest remaining fraction) bucket when multiple match
+        return min(
+            candidates,
+            key=lambda b: (
+                0 if b["fraction"] is not None else 1,
+                b["fraction"] if b["fraction"] is not None else float("inf"),
+                b["id"],
+            ),
+        )
+
+    def _select_for_window(win_name):
+        by_win = [b for b in parsed if b["window"] == win_name]
+        if not by_win:
+            return None
+        if target_pool:
+            exact = [b for b in by_win if b["pool"] == target_pool]
+            if exact:
+                return _pick_bucket(exact)
+            if target_pool == "argon":
+                gem = [b for b in by_win if b["pool"] == "gemini"]
+                if gem:
+                    return _pick_bucket(gem)
+            generic = [b for b in by_win if not b["pool"]]
+            if generic:
+                return _pick_bucket(generic)
+            return None
+        generic = [b for b in by_win if not b["pool"]]
+        return _pick_bucket(generic or by_win)
+
+    b5 = _select_for_window("5h")
+    bw = _select_for_window("weekly")
+    if b5 is None and bw is None:
+        # Fallback if bucket IDs don't declare a recognizable 5h/weekly window
+        if target_pool:
+            scoped = [b for b in parsed if b["pool"] == target_pool] or [b for b in parsed if not b["pool"]]
+        else:
+            scoped = parsed
+        other = _pick_bucket(scoped)
+        return {"5h": None, "weekly": None, "other": other} if other else None
+
+    return {"5h": b5, "weekly": bw, "other": None}
 
 
 def _read_git_head_branch(start_dir):
@@ -247,6 +478,24 @@ def _pb_parse_ts(buf):
     return float(sec) + float(nsec) / 1e9 if sec > 0 else 0.0
 
 
+def _pb_parse_duration(buf):
+    """Decodes google.protobuf.Duration (f1=seconds, f2=nanos) to float seconds."""
+    if not buf:
+        return 0.0
+    sec = 0
+    nsec = 0
+    for fn, wire, val in _pb_iter(buf):
+        if wire == 0:
+            if fn == 1:
+                sec = val
+            elif fn == 2:
+                nsec = val
+    if sec >= (1 << 63) or nsec >= (1 << 63):
+        return 0.0
+    total = float(sec) + float(nsec) / 1e9
+    return total if total > 0.0 else 0.0
+
+
 def _parse_step_tps_sample(meta):
     """Extracts (output_tokens, duration_seconds) from a PLANNER_RESPONSE step metadata blob."""
     if not meta:
@@ -301,6 +550,21 @@ def _extract_limit_from_conn(conn):
         lim = _pb_get_varint(b, 5)
         if lim and 16000 <= lim <= 10000000:
             return int(lim)
+    return None
+
+
+def _extract_ttft_from_conn(conn):
+    """Reads latest valid TTFT (seconds) from gen_metadata (f1.f11) on an open SQLite connection."""
+    rows = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 5").fetchall()
+    for (blob,) in rows:
+        if not blob:
+            continue
+        chat = _pb_get_sub(blob, 1)
+        if not chat:
+            continue
+        ttft_s = _pb_parse_duration(_pb_get_sub(chat, 11))
+        if 0.01 <= ttft_s < 3600.0:
+            return round(ttft_s, 3)
     return None
 
 
@@ -404,6 +668,7 @@ def resolve_db_metrics(conv_id, t_path, cache):
                 break
 
     tps_stats = None
+    last_ttft = None
 
     if db_path and os.path.isfile(db_path):
         try:
@@ -416,15 +681,19 @@ def resolve_db_metrics(conv_id, t_path, cache):
 
         db_cache = cache.setdefault("_db_limits", {})
         tps_cache = cache.setdefault("_db_tps", {})
+        ttft_cache = cache.setdefault("_db_ttft", {})
         cached_lim = db_cache.get(db_path)
         cached_tps = tps_cache.get(db_path)
+        cached_ttft = ttft_cache.get(db_path)
 
         lim_hit = isinstance(cached_lim, dict) and cached_lim.get("sig") == sig and cached_lim.get("limit")
         tps_hit = isinstance(cached_tps, dict) and cached_tps.get("sig") == sig
-        if lim_hit and tps_hit:
-            return int(cached_lim["limit"]), cached_tps
+        ttft_hit = isinstance(cached_ttft, dict) and cached_ttft.get("sig") == sig
+        if lim_hit and tps_hit and ttft_hit:
+            return int(cached_lim["limit"]), cached_tps, cached_ttft.get("ttft")
 
         lim = int(cached_lim["limit"]) if lim_hit else None
+        last_ttft = cached_ttft.get("ttft") if ttft_hit else None
         conn = None
         try:
             conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.15)
@@ -439,8 +708,14 @@ def resolve_db_metrics(conv_id, t_path, cache):
                 tps_cache[db_path] = tps_stats
             else:
                 tps_stats = cached_tps
+            if not ttft_hit:
+                last_ttft = _extract_ttft_from_conn(conn)
+                if len(ttft_cache) > 16 and db_path not in ttft_cache:
+                    ttft_cache.pop(next(iter(ttft_cache)), None)
+                ttft_cache[db_path] = {"sig": sig, "ttft": last_ttft}
         except Exception:
             tps_stats = cached_tps if isinstance(cached_tps, dict) else None
+            last_ttft = cached_ttft.get("ttft") if isinstance(cached_ttft, dict) else None
         finally:
             if conn is not None:
                 try:
@@ -453,11 +728,11 @@ def resolve_db_metrics(conv_id, t_path, cache):
                 db_cache.pop(next(iter(db_cache)), None)
             db_cache[db_path] = {"sig": sig, "limit": lim}
             cache["_last_known_limit"] = lim
-            return lim, tps_stats
+            return lim, tps_stats, last_ttft
 
     # Brand-new session before Turn 1: inherit most recent conversation DB's server limit
     if cache.get("_last_known_limit"):
-        return int(cache["_last_known_limit"]), tps_stats
+        return int(cache["_last_known_limit"]), tps_stats, last_ttft
 
     if os.path.isdir(conv_dir):
         try:
@@ -470,11 +745,11 @@ def resolve_db_metrics(conv_id, t_path, cache):
                 lim = _extract_limit_from_db(cand)
                 if lim:
                     cache["_last_known_limit"] = lim
-                    return lim, tps_stats
+                    return lim, tps_stats, last_ttft
         except Exception:
             pass
 
-    return 512000, tps_stats
+    return 512000, tps_stats, last_ttft
 
 
 def _cache_path():
@@ -650,7 +925,8 @@ def main():
     ckpts = int(t_stats["ckpts"]) if t_stats else 0
     peak_ctx = int(t_stats["peak_ctx"]) if t_stats else 0
 
-    server_limit, tps_stats = resolve_db_metrics(conv_id, t_path, cache)
+    server_limit, tps_stats, last_ttft = resolve_db_metrics(conv_id, t_path, cache)
+    quota_stats = resolve_quota_status(data, model_name, cache)
 
     if json.dumps(cache, sort_keys=True) != before_snapshot:
         save_cache(cache_file, cache)
@@ -700,6 +976,7 @@ def main():
     branch = resolve_git_branch(data)
     if branch and len(branch) > 28:
         branch = branch[:25] + "..."
+    cycle_mode = str(data.get("cycle_mode") or "").strip().lower()
 
     def build_parts(compact=False, include_model=True, drop_extras=False):
         segs = []
@@ -707,6 +984,16 @@ def main():
             segs.append("{m}◈ {name}{r}".format(m=MAGENTA, name=model_name, r=R))
         if branch:
             segs.append("{blue}({br}){r}".format(blue=BLUE, br=branch, r=R))
+        if cycle_mode:
+            if cycle_mode == "plan":
+                cm_color, cm_lbl = CYAN, "PLAN"
+            elif cycle_mode == "auto":
+                cm_color, cm_lbl = YELLOW, "AUTO"
+            elif cycle_mode == "accept-edits":
+                cm_color, cm_lbl = GREEN, ("EDITS" if compact else "ACCEPT-EDITS")
+            else:
+                cm_color, cm_lbl = MAGENTA, cycle_mode.upper()
+            segs.append("{cc}{b}[{lbl}]{r}".format(cc=cm_color, b=B, lbl=cm_lbl, r=R))
 
         if active_ctx > 0 or has_turn:
             tok_lbl = "{}/{}".format(fmt_tok(active_ctx), fmt_tok(effective_limit))
@@ -755,6 +1042,53 @@ def main():
                 segs.append("{dim}TPS{r} {tc}{cur}{r}".format(
                     dim=DIM, r=R, tc=tps_color, cur=fmt_tps(last_tps)
                 ))
+
+        if not drop_extras and isinstance(last_ttft, (int, float)) and last_ttft > 0:
+            ttft_color = RED if last_ttft >= 20.0 else (YELLOW if last_ttft >= 8.0 else (CYAN if last_ttft >= 3.0 else GREEN))
+            segs.append("{dim}首字{r} {tc}{val}{r}".format(
+                dim=DIM, r=R, tc=ttft_color, val=fmt_ttft(last_ttft)
+            ))
+
+        if isinstance(quota_stats, dict):
+            def _fmt_bucket(lbl, bucket):
+                frac = bucket.get("fraction")
+                if frac is not None:
+                    q_color = RED if frac < 0.10 else (YELLOW if frac < 0.25 else GREEN)
+                    val_str = _fmt_quota_pct(frac)
+                else:
+                    q_color = CYAN
+                    val_str = fmt_tok(bucket.get("amount"))
+                eta_str = ""
+                if not compact:
+                    rsec = bucket.get("reset_secs")
+                    if rsec and rsec > 0 and not (frac is not None and frac >= 0.9995 and rsec <= 0):
+                        eta = _fmt_reset_eta(rsec)
+                        if eta:
+                            eta_str = "{dim}({e}){r}".format(dim=DIM, e=eta, r=R)
+                if drop_extras:
+                    lp = "{dim}{l}{r}".format(dim=DIM, l=lbl, r=R) if lbl else ""
+                    return "{lp}{qc}{v}{r}".format(lp=lp, qc=q_color, v=val_str, r=R)
+                lp = "{dim}{l}{r} ".format(dim=DIM, l=lbl, r=R) if lbl else ""
+                if not compact:
+                    return "{lp}{qc}{b}{v}{r}{eta}".format(
+                        lp=lp, qc=q_color, b=B, v=val_str, r=R, eta=eta_str
+                    )
+                return "{lp}{qc}{v}{r}".format(lp=lp, qc=q_color, v=val_str, r=R)
+
+            q_parts = []
+            if quota_stats.get("5h"):
+                q_parts.append(_fmt_bucket("5h", quota_stats["5h"]))
+            if quota_stats.get("weekly"):
+                q_parts.append(_fmt_bucket("周", quota_stats["weekly"]))
+            if not q_parts and quota_stats.get("other"):
+                q_parts.append(_fmt_bucket("", quota_stats["other"]))
+            if q_parts:
+                if drop_extras:
+                    segs.append("{dim}/{r}".format(dim=DIM, r=R).join(q_parts))
+                elif compact:
+                    segs.append("{dim}配额{r} ".format(dim=DIM, r=R) + "{dim}/{r}".format(dim=DIM, r=R).join(q_parts))
+                else:
+                    segs.append("{dim}配额{r} ".format(dim=DIM, r=R) + " {dim}/{r} ".format(dim=DIM, r=R).join(q_parts))
 
         cost_obj = data.get("cost")
         if not drop_extras and isinstance(cost_obj, dict) and cost_obj.get("total_usd") is not None:

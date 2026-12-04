@@ -21,8 +21,9 @@
 - **服务端真实上下文阈值解码**：以 SQLite 只读模式（`?mode=ro`）读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db` 中服务端下发的 `CheckpointConfig.max_context_tokens`（`gen_metadata` `f1.f9.f10.f4` 与 `executor_metadata` `f10.f2.f5`），取 `min(物理窗口, 服务端上限)` 计算真实占比，避免虚标；新会话首轮落库前自动继承最近会话的服务端上限。
 - **静默自动压缩与峰值追踪**：通过 `(inode, offset)` 字节游标增量扫描 `transcript.jsonl`，发生过 `CHECKPOINT` 自动压缩时常驻显示 `压缩×N(峰XXXK)`；支持 `/resume` 恢复会话后回溯上一轮上下文与累计输出。
 - **Git 当前分支展示**：优先读取 payload 中的 `worktree.branch` / `git_branch`，兜底沿工作目录向上查找 `.git/HEAD`（兼容 worktree / submodule 的 `.git` 文件），无需拉起 `git` 子进程，超长分支名自动截断至 28 字符。
-- **实时生成速度（TPS）监控**：增量扫描本地会话库 `steps` 表中已完成的 `PLANNER_RESPONSE`（`step_type = 15, status = 3`），解析 Protobuf 起止时间戳与输出 token 数，展示最新一轮 TPS（`>= 60` 绿、`>= 25` 青、`< 25` 黄）；累计 `>= 2` 轮且非紧凑模式时同时显示会话均值 `TPS XX.X(均XX.X)`。
-- **缓存命中、输出、费用与红线预警**：展示 Prompt 缓存命中率（`>= 50%` 绿色高亮）、累计输出 token、会话费用（`cost.total_usd`），当上下文占用 `>= 85%` 时触发红色预警 `即将触发压缩`。
+- **实时生成速度（TPS）与首字延迟（TTFT）监控**：增量扫描本地会话库 `steps` 表中已完成的 `PLANNER_RESPONSE`（`step_type = 15, status = 3`）展示最新与均值 TPS（`>= 60` 绿、`>= 25` 青、`< 25` 黄）；同时从 `gen_metadata`（`f1.f11`）解码最新一轮首字延迟 `首字 X.Xs`（`< 3s` 绿、`< 8s` 青、`< 20s` 黄、`>= 20s` 红）。
+- **权限模式（`cycle_mode`）醒目标识**：当通过 `Shift + Tab` 切换到 `plan` / `auto` / `accept-edits` 模式时，自动在分支旁展示彩色标签 `[PLAN]` / `[AUTO]` / `[ACCEPT-EDITS]`（默认模式不显示）。
+- **缓存命中、输出、配额、费用与红线预警**：展示 Prompt 缓存命中率（`>= 50%` 绿色高亮）、累计输出 token、**当前模型对应的 5 小时 / 每周配额与重置倒计时**（按剩余比例着绿 / 黄 / 红，自动匹配 Gemini / Claude / Argon 额度池）、会话费用（`cost.total_usd`），当上下文占用 `>= 85%` 时触发红色预警 `即将触发压缩`。
 - **宽字符感知的多级自适应排版**：精确计算含中文在内的终端显示宽度，依据 `terminal_width` 自动在“完整信息 → 紧凑模式 → 隐藏模型名 → 隐藏输出/费用”四级间降级，并支持最多两行平滑折行。
 - **零外部依赖、叠加不覆盖原生状态栏**：仅依赖 Python 3 标准库，默认开启 `"stack_with_default": true`，在 `agy` 原生状态栏下方追加展示。
 
@@ -32,7 +33,7 @@
 
 **日常活跃会话：**
 ```text
-◈ Gemini 4 Hydrogen (High) · (main) · context 32.5% (166.4K/512K) · 缓存 94% (152.1K) · 输出 18.2K · TPS 68.5(均61.2)
+◈ Gemini 4 Hydrogen (High) · (main) · context 32.5% (166.4K/512K) · 缓存 94% (152.1K) · 输出 18.2K · TPS 68.5(均61.2) · 配额 5h 82%(3h12m) / 周 94%(6d11h)
 ```
 
 **经历过后台自动压缩的长会话：**
@@ -64,7 +65,9 @@ agy（stdin 下发 JSON payload）
 |------|------|----------|
 | 真实压缩阈值 | `CheckpointConfig.max_context_tokens` | SQLite `?mode=ro` + 纯 Python Protobuf wire 解码 |
 | 压缩次数 / 峰值上下文 | `transcript.jsonl` 的 `CHECKPOINT` / `PLANNER_RESPONSE` 事件 | 字节游标增量扫描，只读新增部分 |
-| TPS | `steps` 表已完成步骤（`step_type=15, status=3`） | Protobuf 时间戳 + 输出 token 解析 |
+| TPS / 首字延迟 | `steps` 表（`step_type=15, status=3`）与 `gen_metadata`（`f1.f11`） | Protobuf 时间戳 / Duration 与输出 token 解析 |
+| 权限模式 | payload `cycle_mode` 字段 | `plan` / `auto` / `accept-edits` 彩色标签 |
+| 5h / 每周配额 | payload `quota` 字段 | 按当前模型匹配额度池（Gemini / Claude / Argon），计算剩余占比与重置倒计时 |
 | Git 分支 | payload `worktree.branch` / `.git/HEAD` | 纯文件读取，不拉起子进程 |
 
 ---
