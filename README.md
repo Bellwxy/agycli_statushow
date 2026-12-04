@@ -25,28 +25,38 @@
 - **权限模式（`cycle_mode`）醒目标识**：当通过 `Shift + Tab` 切换到 `plan` / `auto` / `accept-edits` 模式时，自动在分支旁展示彩色标签 `[PLAN]` / `[AUTO]` / `[ACCEPT-EDITS]`（默认模式不显示）。
 - **缓存命中、输出、配额、费用与红线预警**：展示 Prompt 缓存命中率（`>= 50%` 绿色高亮）、累计输出 token、**当前模型对应的 5 小时 / 每周配额与重置倒计时**（按剩余比例着绿 / 黄 / 红，自动匹配 Gemini / Claude / Argon 额度池）、会话费用（`cost.total_usd`），当上下文占用 `>= 85%` 时触发红色预警 `即将触发压缩`。
 - **宽字符感知的多级自适应排版**：精确计算含中文在内的终端显示宽度，依据 `terminal_width` 自动在“完整信息 → 紧凑模式 → 隐藏模型名 → 隐藏输出/费用”四级间降级，并支持最多两行平滑折行。
+- **5 套内置主题 + 终端像素双宠流光边框**：内置 `frost`（默认，星雪积雪 + 翡翠流光）、`cyber`（赛博霓虹）、`aurora`（极光暖焰）、`sakura`（樱花暖暮）四套 24 位真彩像素风主题（含随 `agent_state` 眨眼/摇尾互动的双像素宠与小仙人掌、绕框彗星扫光、深色胶囊徽章、微型油表配额）以及 `classic` 极简单行原版；单帧渲染耗时 `< 1ms`，支持一句话随时热切换，超窄终端（`< 72` 列）自动降级为单行。
 - **零外部依赖、叠加不覆盖原生状态栏**：仅依赖 Python 3 标准库，默认开启 `"stack_with_default": true`，在 `agy` 原生状态栏下方追加展示。
 
 ---
 
-## 显示效果 (Preview)
+## 显示效果与主题 (Preview & Themes)
 
-**日常活跃会话：**
+### 像素流光主题（默认 `frost`，另内置 `cyber` / `aurora` / `sakura`）
+
 ```text
-◈ Gemini 4 Hydrogen (High) · (main) · context 32.5% (166.4K/512K) · 缓存 94% (152.1K) · 输出 18.2K · TPS 68.5(均61.2) · 配额 5h 82%(3h12m) / 周 94%(6d11h)
+          +          .                                         .          *                             ~ . █▄▀███▀▄█  █▄▀██▀█   ▄█ ▄
+   ▂▂▁▁▂▁  ▁▂▂▃▂▁▁▁▂▁  ▁▂▃▂▁▂▁  ▂▃▂▁▁▂▁  ▁▁▂▃▂▁▁▁▂▁  ▁▂▃▁▁▂▁ ▁▂▃▂▁▁▂▁   ▁▂▃▃▂▁▁▂▁  ▁▂▂▁▁▂▁ ▁▂▃▂▁▁▂▁▁  ▁▂▂▃  ▀█▀█▀█▀█▀  ▀█▀█▀█▀▀   ▀▀ 
+╭─ ◈ Gemini 4 Neon (High) ─ (feat/ui) ─ PLAN ──────────────────────────────────────────────────────────────────────────────────────────╮
+│ ctx ██████▒········ 43.5% (222.5K/512K) · 缓存 99% · 输出 98.4K · ▸85.1t/s · 首字 5.0s · 5h ███░ 91%(2h53m) / 周 █░·· 37%(3d22h)    │
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━────────────────────────────────────────────────────────────────────────────╯
 ```
 
-**经历过后台自动压缩的长会话：**
+| 主题名 | 风格说明 |
+|--------|----------|
+| `frost`（默认） | 冰霜星雪流光：飘雪微粒 + 顶框薄积雪 + 翡翠冰青扫光 + 双像素宠与仙人掌 |
+| `cyber` | 赛博霓虹：电光青 ↔ 赛博紫 ↔ 霓虹粉扫光 + 星尘光粒 + 双像素宠 |
+| `aurora` | 极光暖焰：翡翠绿 ↔ 天青 ↔ 鎏金极光波纹 + 双像素宠 |
+| `sakura` | 樱花暖暮：樱花粉 ↔ 蜜桃暖橘 ↔ 淡紫飘瓣 + 暖光扫框 + 双像素宠 |
+| `classic` | 极简原版单行：高密度纯文本 ANSI 状态栏（兼容 16 色终端） |
+
+### 极简单行主题（`classic`）
+
 ```text
-◈ Gemini 4 Hydrogen (High) · (feat/auth) · context 43.4% (222.3K/512K) · 压缩×4(峰511.8K) · 缓存 98% · 输出 420.6K · TPS 54.0(均58.3)
+◈ Gemini 4 Hydrogen (High) · (main) · [PLAN] · context 32.5% (166.4K/512K) · 缓存 94% (152.1K) · 输出 18.2K · TPS 68.5(均61.2) · 首字 2.1s · 配额 5h 82%(3h12m) / 周 94%(6d11h)
 ```
 
-**临近服务端自动压缩红线（`>= 85%` 红色预警）：**
-```text
-◈ Claude Opus 4.5 (High) · (main) · context 88.2% (451.6K/512K) · 缓存 95% (420.1K) · 输出 38.4K · TPS 42.1 · 费用 $1.42 · 即将触发压缩
-```
-
-> 实际终端中带 ANSI 颜色：上下文占比随占用率升高呈 青 → 黄 → 红 渐变，TPS 按速度着绿 / 青 / 黄。欢迎 PR 提交真实终端截图 📸
+> 实际终端中为 24 位真彩色显示（支持 Windows Terminal / iTerm2 / Kitty / WezTerm 等现代终端）。欢迎 PR 提交真实终端截图 📸
 
 ---
 
@@ -155,6 +165,22 @@ chmod +x install.sh uninstall.sh
   /statusline python C:\Users\<你的用户名>\.gemini\antigravity-cli\statushow.py
   ```
   （macOS / Linux 可使用 `/statusline python3 ~/.gemini/antigravity-cli/statushow.py`）
+- **预览所有主题 & 动态扫光**：
+  ```bash
+  # 在终端直接对比 5 套内置主题效果
+  python ~/.gemini/antigravity-cli/statushow.py --themes
+
+  # 观看 8 秒动态演示（飘雪 / 双宠眨眼摇尾 / 边框扫光）
+  python ~/.gemini/antigravity-cli/statushow.py --animate --theme frost
+  ```
+- **随时一键切换主题（免重启 `agy`，下一次刷新立即生效）**：
+  ```bash
+  python ~/.gemini/antigravity-cli/statushow.py --theme cyber
+  python ~/.gemini/antigravity-cli/statushow.py --theme aurora
+  python ~/.gemini/antigravity-cli/statushow.py --theme sakura
+  python ~/.gemini/antigravity-cli/statushow.py --theme classic
+  ```
+  > 也支持通过环境变量 `AGY_STATUS_THEME=cyber` 或命令参数 `--theme cyber` 临时覆盖；安装时也可直接指定 `python statushow.py --install --theme sakura`。
 - **临时开关状态栏**：在 `agy` 内输入 `/statusline off` 或 `/statusline on`。
 
 ---

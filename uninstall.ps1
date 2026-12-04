@@ -2,12 +2,16 @@ $ErrorActionPreference = "Stop"
 
 $AgyDir = Join-Path $HOME ".gemini\antigravity-cli"
 $TargetScript = Join-Path $AgyDir "statushow.py"
+$ThemeFile = Join-Path $AgyDir "statushow_theme.json"
 $SettingsFile = Join-Path $AgyDir "settings.json"
 
 Write-Host "==> Uninstalling agycli_statushow..."
 
 if (Test-Path $TargetScript) {
     Remove-Item $TargetScript -Force
+}
+if (Test-Path $ThemeFile) {
+    Remove-Item $ThemeFile -Force
 }
 
 $TempDir = [System.IO.Path]::GetTempPath()
